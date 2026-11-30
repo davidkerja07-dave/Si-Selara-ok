@@ -13,13 +13,13 @@ import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 /**
- * Cloud Firestore repository providing real-time synchronized data access across devices.
+ * Repository backing Si-Sera bookings with Cloud Firestore for real-time cross-device sync.
  */
 class BookingRepository(
     private val db: FirebaseFirestore,
@@ -33,134 +33,20 @@ class BookingRepository(
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Pengguna harus masuk dengan akun Google terlebih dahulu.")
+            ?: throw IllegalStateException("Pengguna harus masuk dengan akun Google sebelum mengakses data cloud.")
     }
 
-    /**
-     * Registers or verifies this Google-authenticated device in the shared Kemenag workspace
-     * after password verification so bookings sync in real time across devices.
-     */
-    suspend fun ensureWorkspaceMembership(
-        accessHash: String,
-        displayName: String?
-    ): Result<Unit> {
-        val uidSnapshot = auth.currentUser?.uid ?: "unauthenticated"
-        var currentPath = "workspaces/${WorkspaceConstants.WORKSPACE_ID}/members/$uidSnapshot"
-        var currentOp = OperationType.WRITE
-
-        return try {
-            val uid = requireUserId()
-            val memberRef = db.collection("workspaces")
-                .document(WorkspaceConstants.WORKSPACE_ID)
-                .collection("members")
-                .document(uid)
-            currentPath = memberRef.path
-
-            val memberSnapshot = memberRef.get().await()
-            val trimmedName = displayName?.trim()?.take(100)?.takeIf { it.isNotEmpty() }
-
-            if (!memberSnapshot.exists()) {
-                currentOp = OperationType.CREATE
-                val memberPayload = buildMap<String, Any> {
-                    put("userId", uid)
-                    put("accessHash", accessHash)
-                    if (trimmedName != null) put("displayName", trimmedName)
-                    put("createdAt", FieldValue.serverTimestamp())
-                    put("updatedAt", FieldValue.serverTimestamp())
-                }
-                memberRef.set(memberPayload).await()
-            } else if (trimmedName != null) {
-                currentOp = OperationType.UPDATE
-                memberRef.update(
-                    mapOf(
-                        "displayName" to trimmedName,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            val workspaceRef = db.collection("workspaces").document(WorkspaceConstants.WORKSPACE_ID)
-            currentPath = workspaceRef.path
-            val workspaceExists = try {
-                currentOp = OperationType.GET
-                workspaceRef.get().await().exists()
-            } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    // Document exists and this newly verified device is not yet in memberUids
-                    true
-                } else {
-                    throw e
-                }
-            }
-
-            if (!workspaceExists) {
-                currentOp = OperationType.CREATE
-                workspaceRef.set(
-                    mapOf(
-                        "name" to WorkspaceConstants.WORKSPACE_NAME,
-                        "ownerId" to uid,
-                        "memberUids" to listOf(uid),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                currentOp = OperationType.UPDATE
-                workspaceRef.update(
-                    mapOf(
-                        "memberUids" to FieldValue.arrayUnion(uid),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, currentOp, currentPath)
-            Result.failure(e)
-        }
-    }
+    private fun bookingsCollection(userId: String) =
+        db.collection("users").document(userId).collection("bookings")
 
     /**
-     * Observes the live list of authorized workspace member UIDs.
+     * Real-time snapshot Flow of all bookings scoped to the authenticated user.
      */
-    fun observeWorkspaceMembers(userId: String): Flow<List<String>> = flow {
-        require(userId.isNotBlank()) { "User ID must not be blank" }
-        val docRef = db.collection("workspaces").document(WorkspaceConstants.WORKSPACE_ID)
-        val path = docRef.path
-        emitAll(
-            docRef.snapshots()
-                .map { snapshot ->
-                    val raw = snapshot.get("memberUids") as? List<*>
-                    val members = raw?.filterIsInstance<String>().orEmpty()
-                    if (userId in members) members else (members + userId).distinct()
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
-                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
-                    }
-                    emit(listOf(userId))
-                }
-        )
-    }
-
-    /**
-     * Real-time stream of all bookings visible to [userId], ordered chronologically.
-     * Client query aligns 1:1 with `allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids`.
-     */
-    fun observeBookings(userId: String): Flow<List<BookingEntity>> = flow {
-        require(userId.isNotBlank()) { "User ID must not be blank" }
-        val path = "bookings"
-        emitAll(
-            db.collection(path)
-                .whereArrayContains("memberUids", userId)
+    fun observeBookings(userId: String): Flow<List<BookingEntity>> {
+        if (userId.isBlank()) return flowOf(emptyList())
+        val path = "users/$userId/bookings"
+        return flow {
+            bookingsCollection(userId)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -182,11 +68,12 @@ class BookingRepository(
                     }
                     throw error
                 }
-        )
+                .collect { emit(it) }
+        }
     }
 
     /**
-     * Checks live Firestore bookings for a date + hall conflict before saving.
+     * Checks live Firestore data for scheduling conflicts on a specific hall and date.
      */
     suspend fun isAulaBooked(
         userId: String,
@@ -194,43 +81,72 @@ class BookingRepository(
         tanggalEpochMs: Long,
         excludeId: String?
     ): Boolean {
-        val path = "bookings"
+        val path = "users/$userId/bookings"
         return try {
-            require(userId.isNotBlank()) { "User ID must not be blank" }
-            val snapshot = db.collection(path)
-                .whereArrayContains("memberUids", userId)
+            val uid = requireUserId()
+            check(uid == userId) { "Sesi akun Google berubah; operasi dibatalkan." }
+            val snapshot = bookingsCollection(uid)
+                .whereEqualTo("tanggalEpochMs", tanggalEpochMs)
+                .whereEqualTo("pilihanAula", aula)
                 .get()
                 .await()
-            val bookings = snapshot.toObjects(
-                BookingEntity::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            )
-            bookings.any {
-                it.pilihanAula == aula &&
-                    it.tanggalEpochMs == tanggalEpochMs &&
-                    (excludeId == null || it.id != excludeId)
-            }
+            snapshot.documents.any { doc -> excludeId.isNullOrBlank() || doc.id != excludeId }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, path)
-            false
+            throw e
         }
     }
 
-    suspend fun insertBooking(
-        booking: BookingEntity,
-        authorizedMembers: List<String>
-    ): Result<Unit> {
-        var docPath = "bookings"
+    /**
+     * Creates a new booking document in Cloud Firestore using FieldValue.serverTimestamp().
+     */
+    suspend fun addBooking(
+        userId: String,
+        namaPeminjam: String,
+        tanggalPeminjaman: String,
+        tanggalEpochMs: Long,
+        durasiPinjam: String,
+        noWhatsapp: String,
+        pilihanAula: String,
+        catatan: String
+    ): Result<String> {
+        var docPath = "users/$userId/bookings"
         return try {
             val uid = requireUserId()
-            validateBookingFields(booking)
-            val docRef = db.collection("bookings").document()
+            check(uid == userId) { "Sesi akun Google berubah; operasi dibatalkan." }
+
+            val cleanNama = namaPeminjam.trim()
+            val cleanTanggal = tanggalPeminjaman.trim()
+            val cleanDurasi = durasiPinjam.trim()
+            val cleanWa = noWhatsapp.trim()
+            val cleanCatatan = catatan.trim().take(1000)
+
+            require(cleanNama.length in 3..120) { "Nama peminjam harus 3 hingga 120 karakter." }
+            require(cleanTanggal.length in 8..20) { "Format tanggal tidak valid." }
+            require(tanggalEpochMs >= 0L) { "Tanggal tidak valid." }
+            require(cleanDurasi.length in 1..50) { "Durasi peminjaman harus 1 hingga 50 karakter." }
+            require(cleanWa.length in 9..25) { "Nomor WhatsApp harus 9 hingga 25 karakter." }
+            require(pilihanAula in AulaConstants.AULA_OPTIONS) { "Pilihan aula tidak valid." }
+
+            val docRef = bookingsCollection(uid).document()
             docPath = docRef.path
-            val payload = booking.toCreateMap(uid, authorizedMembers)
+
+            val payload = mapOf(
+                "userId" to uid,
+                "namaPeminjam" to cleanNama,
+                "tanggalPeminjaman" to cleanTanggal,
+                "tanggalEpochMs" to tanggalEpochMs,
+                "durasiPinjam" to cleanDurasi,
+                "noWhatsapp" to cleanWa,
+                "pilihanAula" to pilihanAula,
+                "catatan" to cleanCatatan,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
             docRef.set(payload).await()
-            Result.success(Unit)
+            Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -239,41 +155,53 @@ class BookingRepository(
         }
     }
 
-    suspend fun updateBooking(booking: BookingEntity): Result<Unit> {
-        var docPath = "bookings/${booking.id}"
-        return try {
-            requireUserId()
-            require(booking.id.isNotBlank()) { "ID peminjaman tidak boleh kosong untuk pembaruan." }
-            validateBookingFields(booking)
-            val docRef = db.collection("bookings").document(booking.id)
-            docPath = docRef.path
-            docRef.update(booking.toEditUpdateMap()).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun syncBookingMembers(
+    /**
+     * Performs a partial update preserving immutable userId and createdAt fields.
+     */
+    suspend fun updateBooking(
+        userId: String,
         bookingId: String,
-        creatorUid: String,
-        memberUids: List<String>
+        namaPeminjam: String,
+        tanggalPeminjaman: String,
+        tanggalEpochMs: Long,
+        durasiPinjam: String,
+        noWhatsapp: String,
+        pilihanAula: String,
+        catatan: String
     ): Result<Unit> {
-        val docPath = "bookings/$bookingId"
+        var docPath = "users/$userId/bookings/$bookingId"
         return try {
-            requireUserId()
-            require(bookingId.isNotBlank()) { "Booking ID must not be blank" }
-            val merged = (memberUids + creatorUid).distinct().take(100)
-            db.collection("bookings").document(bookingId)
-                .update(
-                    mapOf(
-                        "memberUids" to merged,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            val uid = requireUserId()
+            check(uid == userId) { "Sesi akun Google berubah; operasi dibatalkan." }
+            require(bookingId.isNotBlank()) { "ID peminjaman tidak boleh kosong." }
+
+            val cleanNama = namaPeminjam.trim()
+            val cleanTanggal = tanggalPeminjaman.trim()
+            val cleanDurasi = durasiPinjam.trim()
+            val cleanWa = noWhatsapp.trim()
+            val cleanCatatan = catatan.trim().take(1000)
+
+            require(cleanNama.length in 3..120) { "Nama peminjam harus 3 hingga 120 karakter." }
+            require(cleanTanggal.length in 8..20) { "Format tanggal tidak valid." }
+            require(tanggalEpochMs >= 0L) { "Tanggal tidak valid." }
+            require(cleanDurasi.length in 1..50) { "Durasi peminjaman harus 1 hingga 50 karakter." }
+            require(cleanWa.length in 9..25) { "Nomor WhatsApp harus 9 hingga 25 karakter." }
+            require(pilihanAula in AulaConstants.AULA_OPTIONS) { "Pilihan aula tidak valid." }
+
+            val docRef = bookingsCollection(uid).document(bookingId)
+            docPath = docRef.path
+
+            val updates = mapOf(
+                "namaPeminjam" to cleanNama,
+                "tanggalPeminjaman" to cleanTanggal,
+                "tanggalEpochMs" to tanggalEpochMs,
+                "durasiPinjam" to cleanDurasi,
+                "noWhatsapp" to cleanWa,
+                "pilihanAula" to pilihanAula,
+                "catatan" to cleanCatatan,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -283,12 +211,18 @@ class BookingRepository(
         }
     }
 
-    suspend fun deleteBooking(booking: BookingEntity): Result<Unit> {
-        val docPath = "bookings/${booking.id}"
+    /**
+     * Deletes a booking document from Cloud Firestore.
+     */
+    suspend fun deleteBooking(userId: String, bookingId: String): Result<Unit> {
+        var docPath = "users/$userId/bookings/$bookingId"
         return try {
-            requireUserId()
-            require(booking.id.isNotBlank()) { "ID peminjaman tidak boleh kosong untuk penghapusan." }
-            db.collection("bookings").document(booking.id).delete().await()
+            val uid = requireUserId()
+            check(uid == userId) { "Sesi akun Google berubah; operasi dibatalkan." }
+            require(bookingId.isNotBlank()) { "ID peminjaman tidak boleh kosong." }
+            val docRef = bookingsCollection(uid).document(bookingId)
+            docPath = docRef.path
+            docRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -296,16 +230,5 @@ class BookingRepository(
             handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
-    }
-
-    private fun validateBookingFields(booking: BookingEntity) {
-        val nama = booking.namaPeminjam.trim()
-        require(nama.length in 3..100) { "Nama peminjam harus antara 3 hingga 100 karakter." }
-        require(booking.tanggalPeminjaman.trim().length in 10..20) { "Format tanggal tidak valid." }
-        require(booking.tanggalEpochMs > 0L) { "Tanggal peminjaman harus dipilih." }
-        require(booking.durasiPinjam.trim().length in 3..30) { "Durasi peminjaman tidak valid." }
-        require(booking.noWhatsapp.trim().length in 9..20) { "Nomor WhatsApp harus antara 9 hingga 20 karakter." }
-        require(booking.pilihanAula in AulaConstants.AULA_OPTIONS) { "Pilihan aula tidak valid." }
-        require(booking.catatan.trim().length <= 500) { "Catatan maksimal 500 karakter." }
     }
 }

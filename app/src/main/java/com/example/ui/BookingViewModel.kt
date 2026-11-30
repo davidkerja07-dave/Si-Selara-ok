@@ -9,7 +9,6 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AulaConstants
 import com.example.data.BookingEntity
 import com.example.data.BookingRepository
-import com.example.data.WorkspaceConstants
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,10 +29,10 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-sealed interface UiState<out T> {
-    data object Loading : UiState<Nothing>
-    data class Success<T>(val data: T) : UiState<T>
-    data class Error(val message: String) : UiState<Nothing>
+sealed interface BookingsUiState {
+    data object Loading : BookingsUiState
+    data class Success(val bookings: List<BookingEntity>) : BookingsUiState
+    data class Error(val message: String) : BookingsUiState
 }
 
 data class FormState(
@@ -74,8 +73,8 @@ class BookingViewModel(
     private val currentUserId: String
 ) : ViewModel() {
 
-    val bookingsUiState: StateFlow<UiState<List<BookingEntity>>> = repository.observeBookings(currentUserId)
-        .map<List<BookingEntity>, UiState<List<BookingEntity>>> { UiState.Success(it) }
+    val bookingsUiState: StateFlow<BookingsUiState> = repository.observeBookings(currentUserId)
+        .map<List<BookingEntity>, BookingsUiState> { BookingsUiState.Success(it) }
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
@@ -83,44 +82,38 @@ class BookingViewModel(
             if (firestoreError == null && error is CancellationException) throw error
             val rootError = firestoreError ?: error
             Log.w(TAG, "Error observing bookings", rootError)
-            emit(UiState.Error(rootError.localizedMessage ?: "Gagal menyinkronkan data jadwal aula"))
+            emit(
+                BookingsUiState.Error(
+                    rootError.localizedMessage ?: "Gagal menyinkronkan jadwal aula dari cloud."
+                )
+            )
         }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            initialValue = UiState.Loading
+            initialValue = BookingsUiState.Loading
         )
 
     val allBookings: StateFlow<List<BookingEntity>> = bookingsUiState
-        .map { state -> (state as? UiState.Success)?.data.orEmpty() }
+        .map { state -> (state as? BookingsUiState.Success)?.bookings ?: emptyList() }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = emptyList()
         )
 
-    private val workspaceMembers: StateFlow<List<String>> = repository.observeWorkspaceMembers(currentUserId)
-        .catch { error ->
-            if (error is CancellationException) throw error
-            emit(listOf(currentUserId))
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            initialValue = listOf(currentUserId)
-        )
-
-    // Form State
     private val _formState = MutableStateFlow(FormState())
     val formState: StateFlow<FormState> = _formState.asStateFlow()
 
-    // Real-time map of booked halls for the currently chosen form date (excluding current editing booking)
     val bookedAulasOnSelectedDate: StateFlow<Map<String, BookingEntity>> = combine(
         allBookings,
         _formState
     ) { bookings, form ->
         bookings
-            .filter { it.tanggalEpochMs == form.tanggalEpochMs && (form.editingId == null || it.id != form.editingId) }
+            .filter {
+                it.tanggalEpochMs == form.tanggalEpochMs &&
+                    (form.editingId == null || it.id != form.editingId)
+            }
             .associateBy { it.pilihanAula }
     }.stateIn(
         scope = viewModelScope,
@@ -131,19 +124,15 @@ class BookingViewModel(
     private val _weekOffset = MutableStateFlow(0)
     val weekOffset: StateFlow<Int> = _weekOffset.asStateFlow()
 
-    // Filter by Aula on weekly screen ("Semua", "Aula PLHUT", "Aula Kemenag", "Aula Kecil")
     private val _selectedAulaFilter = MutableStateFlow("Semua")
     val selectedAulaFilter: StateFlow<String> = _selectedAulaFilter.asStateFlow()
 
-    // Search query
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    // Active bottom navigation tab (0 = Form Peminjaman, 1 = Rekap Mingguan, 2 = Semua Arsip)
     private val _currentTab = MutableStateFlow(1)
     val currentTab: StateFlow<Int> = _currentTab.asStateFlow()
 
-    // UI Events (Snackbar messages)
     private val _uiEvent = MutableSharedFlow<String>()
     val uiEvent: SharedFlow<String> = _uiEvent.asSharedFlow()
 
@@ -152,8 +141,7 @@ class BookingViewModel(
     private val shortRangeFormat = SimpleDateFormat("d MMM yyyy", Locale("id", "ID"))
 
     init {
-        val today = System.currentTimeMillis()
-        val cleanMidnight = normalizeMidnight(today)
+        val cleanMidnight = normalizeToMidnight(System.currentTimeMillis())
         _formState.update {
             it.copy(
                 tanggalEpochMs = cleanMidnight,
@@ -161,56 +149,45 @@ class BookingViewModel(
                 tanggalDisplay = indonesianDateFormat.format(Date(cleanMidnight))
             )
         }
-
-        // Automatically propagate new authorized workspace devices to existing shared bookings
-        viewModelScope.launch {
-            combine(workspaceMembers, allBookings) { members, bookings ->
-                members to bookings
-            }.collect { (members, bookings) ->
-                if (members.size > 1) {
-                    bookings.filter { booking ->
-                        booking.id.isNotBlank() && !booking.memberUids.containsAll(members)
-                    }.forEach { booking ->
-                        val ownerUid = booking.userId.ifBlank { currentUserId }
-                        repository.syncBookingMembers(booking.id, ownerUid, members)
-                    }
-                }
-            }
-        }
     }
 
-    private fun normalizeMidnight(epochMs: Long): Long {
-        return Calendar.getInstance().apply {
+    private fun normalizeToMidnight(epochMs: Long): Long {
+        val calendar = Calendar.getInstance().apply {
             timeInMillis = epochMs
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
+        }
+        return calendar.timeInMillis
     }
 
     fun selectTab(tab: Int) {
         _currentTab.value = tab
     }
 
-    // --- FORM ACTIONS ---
-
     fun onNamaChanged(nama: String) {
-        val bounded = nama.take(100)
+        val trimmedLen = nama.trim().length
         _formState.update {
             it.copy(
-                namaPeminjam = bounded,
-                namaError = if (bounded.trim().length < 3) "Nama peminjam minimal 3 karakter" else null
+                namaPeminjam = nama.take(120),
+                namaError = when {
+                    trimmedLen < 3 -> "Nama peminjam minimal 3 karakter"
+                    trimmedLen > 120 -> "Nama peminjam maksimal 120 karakter"
+                    else -> null
+                }
             )
         }
     }
 
     fun onTanggalSelected(epochMs: Long) {
-        val cleanMidnight = normalizeMidnight(epochMs)
-
+        val cleanMidnight = normalizeToMidnight(epochMs)
         val currentForm = _formState.value
         val bookedOnDate = allBookings.value
-            .filter { it.tanggalEpochMs == cleanMidnight && (currentForm.editingId == null || it.id != currentForm.editingId) }
+            .filter {
+                it.tanggalEpochMs == cleanMidnight &&
+                    (currentForm.editingId == null || it.id != currentForm.editingId)
+            }
             .associateBy { it.pilihanAula }
 
         var currentAula = currentForm.pilihanAula
@@ -248,7 +225,8 @@ class BookingViewModel(
         _formState.update {
             it.copy(
                 durasiNilai = filtered,
-                durasiError = if (filtered.isBlank() || filtered.toIntOrNull() == 0) "Durasi pinjam harus diisi angka valid" else null
+                durasiError = if (filtered.isBlank() || filtered.toIntOrNull() == 0)
+                    "Durasi pinjam harus diisi angka valid" else null
             )
         }
     }
@@ -258,12 +236,12 @@ class BookingViewModel(
     }
 
     fun onWhatsappChanged(wa: String) {
-        val filtered = wa.filter { it.isDigit() || it == '+' }.take(20)
-        val digitsCount = filtered.count { it.isDigit() }
+        val filtered = wa.filter { it.isDigit() || it == '+' }.take(25)
+        val isValid = filtered.length >= 9
         _formState.update {
             it.copy(
                 noWhatsapp = filtered,
-                whatsappError = if (digitsCount < 9 || filtered.length < 9) "Nomor WhatsApp minimal 9 digit angka" else null
+                whatsappError = if (!isValid) "Nomor WhatsApp minimal 9 digit angka" else null
             )
         }
     }
@@ -280,7 +258,9 @@ class BookingViewModel(
 
         if (bookedEntity != null) {
             _formState.update {
-                it.copy(aulaError = "Gedung $aula sudah disewa oleh ${bookedEntity.namaPeminjam} pada tanggal ini dan tidak dapat dipilih.")
+                it.copy(
+                    aulaError = "Gedung $aula sudah disewa oleh ${bookedEntity.namaPeminjam} pada tanggal ini dan tidak dapat dipilih."
+                )
             }
             viewModelScope.launch {
                 _uiEvent.emit("Tidak dapat dipilih: $aula sudah disewa oleh ${bookedEntity.namaPeminjam}.")
@@ -297,7 +277,7 @@ class BookingViewModel(
     }
 
     fun onCatatanChanged(catatan: String) {
-        _formState.update { it.copy(catatan = catatan.take(500)) }
+        _formState.update { it.copy(catatan = catatan.take(1000)) }
     }
 
     fun startEditBooking(booking: BookingEntity) {
@@ -322,12 +302,12 @@ class BookingViewModel(
     }
 
     fun resetForm() {
-        val cleanMidnight = normalizeMidnight(System.currentTimeMillis())
-
+        val cleanMidnight = normalizeToMidnight(System.currentTimeMillis())
         val bookedToday = allBookings.value
             .filter { it.tanggalEpochMs == cleanMidnight }
             .associateBy { it.pilihanAula }
-        val defaultAula = AulaConstants.AULA_OPTIONS.firstOrNull { !bookedToday.containsKey(it) } ?: AulaConstants.AULA_PLHUT
+        val defaultAula = AulaConstants.AULA_OPTIONS.firstOrNull { !bookedToday.containsKey(it) }
+            ?: AulaConstants.AULA_PLHUT
 
         _formState.value = FormState(
             editingId = null,
@@ -353,9 +333,9 @@ class BookingViewModel(
         var updatedDurasiError: String? = null
         var updatedWhatsappError: String? = null
 
-        val trimmedNama = state.namaPeminjam.trim()
-        if (trimmedNama.length !in 3..100) {
-            updatedNamaError = "Nama peminjam harus 3 hingga 100 karakter"
+        val cleanNama = state.namaPeminjam.trim()
+        if (cleanNama.length !in 3..120) {
+            updatedNamaError = "Nama peminjam harus 3 hingga 120 karakter"
             hasError = true
         }
 
@@ -365,10 +345,10 @@ class BookingViewModel(
             hasError = true
         }
 
-        val trimmedWa = state.noWhatsapp.trim()
-        val waDigits = trimmedWa.filter { it.isDigit() }
-        if (waDigits.length < 9 || trimmedWa.length !in 9..20) {
-            updatedWhatsappError = "Nomor WhatsApp harus 9 hingga 20 karakter"
+        val cleanWa = state.noWhatsapp.trim()
+        val waDigits = cleanWa.filter { it.isDigit() }
+        if (waDigits.length < 9 || cleanWa.length > 25) {
+            updatedWhatsappError = "Nomor WhatsApp minimal 9 digit angka (maksimal 25 karakter)"
             hasError = true
         }
 
@@ -389,7 +369,6 @@ class BookingViewModel(
         viewModelScope.launch {
             _formState.update { it.copy(isSaving = true) }
             try {
-                // Live Firestore conflict check across all synchronized devices
                 val isAlreadyBooked = repository.isAulaBooked(
                     userId = currentUserId,
                     aula = state.pilihanAula,
@@ -411,48 +390,50 @@ class BookingViewModel(
                 }
 
                 val durasiString = "${state.durasiNilai} ${state.durasiSatuan}"
-                val result = if (state.editingId != null) {
-                    val updatedBooking = BookingEntity(
-                        id = state.editingId,
-                        userId = currentUserId,
-                        workspaceId = WorkspaceConstants.WORKSPACE_ID,
-                        namaPeminjam = trimmedNama,
-                        tanggalPeminjaman = state.tanggalFormatted,
-                        tanggalEpochMs = state.tanggalEpochMs,
-                        durasiPinjam = durasiString,
-                        noWhatsapp = trimmedWa,
-                        pilihanAula = state.pilihanAula,
-                        catatan = state.catatan.trim().take(500)
-                    )
-                    repository.updateBooking(updatedBooking)
-                } else {
-                    val newBooking = BookingEntity(
-                        userId = currentUserId,
-                        workspaceId = WorkspaceConstants.WORKSPACE_ID,
-                        memberUids = workspaceMembers.value,
-                        namaPeminjam = trimmedNama,
-                        tanggalPeminjaman = state.tanggalFormatted,
-                        tanggalEpochMs = state.tanggalEpochMs,
-                        durasiPinjam = durasiString,
-                        noWhatsapp = trimmedWa,
-                        pilihanAula = state.pilihanAula,
-                        catatan = state.catatan.trim().take(500)
-                    )
-                    repository.insertBooking(newBooking, workspaceMembers.value)
-                }
+                val editingId = state.editingId
 
-                if (result.isSuccess) {
-                    val msg = if (state.editingId != null)
-                        "Peminjaman aula berhasil diperbarui & disinkronkan online!"
-                    else
-                        "Peminjaman aula berhasil disimpan & disinkronkan online!"
-                    _uiEvent.emit(msg)
-                    resetForm()
-                    _currentTab.value = 1
+                if (editingId != null) {
+                    val result = repository.updateBooking(
+                        userId = currentUserId,
+                        bookingId = editingId,
+                        namaPeminjam = cleanNama,
+                        tanggalPeminjaman = state.tanggalFormatted,
+                        tanggalEpochMs = state.tanggalEpochMs,
+                        durasiPinjam = durasiString,
+                        noWhatsapp = cleanWa,
+                        pilihanAula = state.pilihanAula,
+                        catatan = state.catatan.trim()
+                    )
+                    result.onSuccess {
+                        _uiEvent.emit("Peminjaman aula diperbarui dan tersinkron ke cloud!")
+                        resetForm()
+                        _currentTab.value = 1
+                    }.onFailure { error ->
+                        _uiEvent.emit("Gagal memperbarui data cloud: ${error.localizedMessage ?: "Periksa koneksi internet"}")
+                    }
                 } else {
-                    val err = result.exceptionOrNull()
-                    _uiEvent.emit("Gagal menyimpan ke server: ${err?.localizedMessage ?: "Terjadi kesalahan jaringan"}")
+                    val result = repository.addBooking(
+                        userId = currentUserId,
+                        namaPeminjam = cleanNama,
+                        tanggalPeminjaman = state.tanggalFormatted,
+                        tanggalEpochMs = state.tanggalEpochMs,
+                        durasiPinjam = durasiString,
+                        noWhatsapp = cleanWa,
+                        pilihanAula = state.pilihanAula,
+                        catatan = state.catatan.trim()
+                    )
+                    result.onSuccess {
+                        _uiEvent.emit("Peminjaman aula disimpan ke cloud secara real-time!")
+                        resetForm()
+                        _currentTab.value = 1
+                    }.onFailure { error ->
+                        _uiEvent.emit("Gagal menyimpan ke cloud: ${error.localizedMessage ?: "Periksa koneksi internet"}")
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiEvent.emit("Gagal memproses penyimpanan cloud: ${e.localizedMessage ?: "Periksa koneksi internet"}")
             } finally {
                 _formState.update { it.copy(isSaving = false) }
             }
@@ -461,17 +442,14 @@ class BookingViewModel(
 
     fun deleteBooking(booking: BookingEntity) {
         viewModelScope.launch {
-            val result = repository.deleteBooking(booking)
-            if (result.isSuccess) {
-                _uiEvent.emit("Data peminjaman telah dihapus secara online.")
-            } else {
-                val err = result.exceptionOrNull()
-                _uiEvent.emit("Gagal menghapus: ${err?.localizedMessage ?: "Terjadi kesalahan jaringan"}")
+            val result = repository.deleteBooking(currentUserId, booking.id)
+            result.onSuccess {
+                _uiEvent.emit("Data peminjaman telah dihapus dari cloud.")
+            }.onFailure { error ->
+                _uiEvent.emit("Gagal menghapus dari cloud: ${error.localizedMessage ?: "Periksa koneksi internet"}")
             }
         }
     }
-
-    // --- REKAP MINGGUAN & STATISTIK ---
 
     fun nextWeek() {
         _weekOffset.update { it + 1 }
@@ -529,7 +507,7 @@ class BookingViewModel(
     }
 
     val currentWeekRange: StateFlow<WeekRange> = _weekOffset
-        .map { offset -> getWeekRange(offset) }
+        .combine(MutableStateFlow(Unit)) { offset, _ -> getWeekRange(offset) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -557,19 +535,21 @@ class BookingViewModel(
         currentWeekRange
     ) { bookings, weekRange ->
         val weekItems = bookings.filter { it.tanggalEpochMs in weekRange.startEpochMs..weekRange.endEpochMs }
+        val plhut = weekItems.count { it.pilihanAula == AulaConstants.AULA_PLHUT }
+        val kemenag = weekItems.count { it.pilihanAula == AulaConstants.AULA_KEMENAG }
+        val kecil = weekItems.count { it.pilihanAula == AulaConstants.AULA_KECIL }
+
         WeeklyStats(
             totalSemua = weekItems.size,
-            totalPlhut = weekItems.count { it.pilihanAula == AulaConstants.AULA_PLHUT },
-            totalKemenag = weekItems.count { it.pilihanAula == AulaConstants.AULA_KEMENAG },
-            totalKecil = weekItems.count { it.pilihanAula == AulaConstants.AULA_KECIL }
+            totalPlhut = plhut,
+            totalKemenag = kemenag,
+            totalKecil = kecil
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = WeeklyStats()
     )
-
-    // --- ACTIONS: WHATSAPP & SHARE ---
 
     fun openWhatsApp(context: Context, rawNumber: String, namaPeminjam: String, aula: String, tanggal: String) {
         var cleanNumber = rawNumber.filter { it.isDigit() }
@@ -638,7 +618,7 @@ class BookingViewModel(
     }
 
     private companion object {
-        const val TAG = "BookingViewModel"
+        const val TAG = "BookingVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
     }
 }

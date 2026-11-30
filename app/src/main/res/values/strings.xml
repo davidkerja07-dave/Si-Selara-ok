@@ -3,18 +3,9 @@
     <string name="app_full_name">Si-Sera (Aplikasi Sewa dan Rekap Aula) Kemenag Kota Mojokerto</string>
     <string name="kemenag_mojokerto">Kemenag Kota Mojokerto</string>
     <string name="logo_kemenag_desc">Logo Kementerian Agama</string>
-    <string name="login_title">Masuk ke Aplikasi</string>
-    <string name="login_subtitle">Masukkan password untuk mengakses layanan sewa dan rekap aula</string>
-    <string name="login_password_label">Password</string>
-    <string name="login_password_hint">Masukkan password aplikasi</string>
-    <string name="login_button">Masuk</string>
-    <string name="show_password_desc">Tampilkan password</string>
-    <string name="hide_password_desc">Sembunyikan password</string>
-    <string name="logout_desc">Keluar / Kunci Aplikasi</string>
-    <string name="google_signin_button">Masuk dengan Google</string>
-    <string name="google_signin_title">Hubungkan Akun Google</string>
-    <string name="google_signin_subtitle">Masuk dengan akun Google untuk sinkronisasi online &amp; real-time antar perangkat Android</string>
-    <string name="google_account_connected">Akun Google terhubung</string>
-    <string name="switch_google_account">Ganti Akun Google</string>
-    <string name="sync_realtime_badge">Online &amp; Real-Time</string>
+    <string name="login_title">Masuk ke Si-Sera Cloud</string>
+    <string name="login_subtitle">Masuk dengan akun Google agar jadwal sewa aula tersimpan di cloud dan tersinkronisasi real-time antar perangkat Android</string>
+    <string name="login_google_button">Masuk dengan Google</string>
+    <string name="sync_status_online">Sinkronisasi Cloud Real-Time Aktif</string>
+    <string name="logout_desc">Keluar Akun Google</string>
 </resources>
