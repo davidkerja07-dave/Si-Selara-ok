@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.AulaConstants
 import com.example.data.BookingEntity
+import com.example.ui.AuthHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -20,18 +21,16 @@ class ExampleRobolectricTest {
     @Test
     fun verifyBookingEntityCreation() {
         val booking = BookingEntity(
-            id = "booking_01",
-            userId = "user_123",
+            id = 1L,
             namaPeminjam = "Drs. H. Mulyadi",
-            tanggalPeminjaman = "2026-11-30",
-            tanggalEpochMs = 1796000000000L,
+            tanggalPeminjaman = "2026-11-04",
+            tanggalEpochMs = 1793760000000L,
             durasiPinjam = "4 Jam",
             noWhatsapp = "081234567890",
             pilihanAula = AulaConstants.AULA_PLHUT,
             catatan = "Rapat Manasik Haji"
         )
-        assertEquals("booking_01", booking.id)
-        assertEquals("user_123", booking.userId)
+        assertEquals(1L, booking.id)
         assertEquals("Drs. H. Mulyadi", booking.namaPeminjam)
         assertEquals(AulaConstants.AULA_PLHUT, booking.pilihanAula)
         assertEquals("4 Jam", booking.durasiPinjam)
@@ -39,13 +38,12 @@ class ExampleRobolectricTest {
 
     @Test
     fun verifyHallConflictDetection() {
-        val targetDate = 1796000000000L
+        val targetDate = 1793760000000L
         val existingBookings = listOf(
             BookingEntity(
-                id = "booking_01",
-                userId = "user_123",
+                id = 1L,
                 namaPeminjam = "H. Ahmad Fauzi",
-                tanggalPeminjaman = "2026-11-30",
+                tanggalPeminjaman = "2026-11-04",
                 tanggalEpochMs = targetDate,
                 durasiPinjam = "4 Jam",
                 noWhatsapp = "081234567890",
@@ -61,5 +59,13 @@ class ExampleRobolectricTest {
         assertTrue(bookedMap.containsKey(AulaConstants.AULA_PLHUT))
         assertFalse(bookedMap.containsKey(AulaConstants.AULA_KEMENAG))
         assertFalse(bookedMap.containsKey(AulaConstants.AULA_KECIL))
+    }
+
+    @Test
+    fun verifyLoginPasswordValidation() {
+        assertTrue(AuthHelper.verifyPassword("kemenag36#"))
+        assertFalse(AuthHelper.verifyPassword("wrongpassword"))
+        assertFalse(AuthHelper.verifyPassword(""))
+        assertFalse(AuthHelper.verifyPassword("kemenag36"))
     }
 }

@@ -1,25 +1,20 @@
 package com.example.data
 
-import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
+import androidx.room.Entity
+import androidx.room.PrimaryKey
 
-@Keep
-@IgnoreExtraProperties
+@Entity(tableName = "bookings")
 data class BookingEntity(
-    @DocumentId val id: String = "",
-    val userId: String = "",
-    val namaPeminjam: String = "",
-    val tanggalPeminjaman: String = "",
-    val tanggalEpochMs: Long = 0L,
-    val durasiPinjam: String = "",
-    val noWhatsapp: String = "",
-    val pilihanAula: String = "",
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val namaPeminjam: String,
+    val tanggalPeminjaman: String,
+    val tanggalEpochMs: Long,
+    val durasiPinjam: String,
+    val noWhatsapp: String,
+    val pilihanAula: String,
     val catatan: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 object AulaConstants {
